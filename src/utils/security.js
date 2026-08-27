@@ -20,6 +20,37 @@
  * Security utility functions for Xget
  */
 
+const SENSITIVE_REQUEST_HEADER_NAMES = [
+  'Authorization',
+  'Cookie',
+  'Proxy-Authorization',
+  'X-API-Key',
+  'API-Key',
+  'X-Goog-API-Key'
+];
+
+/**
+ * Checks whether request headers contain credentials or other secrets that must
+ * not be cached or forwarded across origins during redirects.
+ * @param {Headers} headers Request headers.
+ * @returns {boolean} True when at least one sensitive header is present.
+ */
+export function hasSensitiveRequestHeaders(headers) {
+  return SENSITIVE_REQUEST_HEADER_NAMES.some(name => headers.has(name));
+}
+
+/**
+ * Removes credentials and API keys from a mutable Headers object.
+ * @param {Headers} headers Headers to sanitize in place.
+ * @returns {Headers} The same sanitized Headers object.
+ */
+export function stripSensitiveRequestHeaders(headers) {
+  for (const name of SENSITIVE_REQUEST_HEADER_NAMES) {
+    headers.delete(name);
+  }
+  return headers;
+}
+
 /**
  * Resolves the allowed CORS origin for the current request.
  * @param {Request} request

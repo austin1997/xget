@@ -26,10 +26,12 @@ import {
 } from '../protocols/docker.js';
 import { configureGitHeaders } from '../protocols/git.js';
 import { configureHuggingFaceHeaders } from '../protocols/huggingface.js';
-import { createErrorResponse } from '../utils/security.js';
+import { createErrorResponse, stripSensitiveRequestHeaders } from '../utils/security.js';
 
 const MEDIA_FILE_PATTERN =
   /\.(mp4|avi|mkv|mov|wmv|flv|webm|mp3|wav|flac|aac|ogg|jpg|jpeg|png|gif|bmp|svg|pdf|zip|rar|7z|tar|gz|bz2|xz)$/i;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_SAFE_REDIRECTS = 10;
 
 /**
  * Creates upstream fetch options for the current request.
@@ -38,6 +40,7 @@ const MEDIA_FILE_PATTERN =
  *   cachePolicy?: { allowFetchCache: boolean, edgeTtl: number },
  *   canUseCache: boolean,
  *   config: import('../config/index.js').ApplicationConfig,
+ *   hasSensitiveHeaders: boolean,
  *   request: Request,
  *   requestContext: {
  *     isAI: boolean,
@@ -57,6 +60,7 @@ function createFetchOptions({
   cachePolicy,
   canUseCache,
   config,
+  hasSensitiveHeaders,
   request,
   requestContext,
   shouldPassthroughRequest,
@@ -68,7 +72,7 @@ function createFetchOptions({
   const fetchOptions = {
     method: request.method,
     headers: new Headers(),
-    redirect: 'follow'
+    redirect: hasSensitiveHeaders ? 'manual' : 'follow'
   };
 
   if (request.body !== null && !canUseCache) {
@@ -136,6 +140,80 @@ function createFetchOptions({
 }
 
 /**
+ * Safely follows redirects for authenticated requests.
+ *
+ * Cloudflare Workers forwards request headers when redirect='follow', including
+ * credentials. For sensitive requests we therefore use manual redirects and
+ * remove credentials before crossing to a different origin.
+ *
+ * Request bodies cannot be replayed safely after they have already been sent.
+ * Body-preserving redirects (for example POST with 307/308) are rejected rather
+ * than risking duplicate side effects or credential leakage.
+ * @param {Response} initialResponse Initial upstream response.
+ * @param {string} initialUrl Initial upstream URL.
+ * @param {RequestInit} initialOptions Initial fetch options.
+ * @returns {Promise<Response>} Final upstream response or a local safety error.
+ */
+async function followSensitiveRedirects(initialResponse, initialUrl, initialOptions) {
+  let response = initialResponse;
+  let currentUrl = new URL(initialUrl);
+  let currentOptions = /** @type {RequestInit} */ ({ ...initialOptions, redirect: 'manual' });
+
+  for (let redirectCount = 0; REDIRECT_STATUSES.has(response.status); redirectCount++) {
+    if (redirectCount >= MAX_SAFE_REDIRECTS) {
+      return createErrorResponse('Too many upstream redirects', 409);
+    }
+
+    const location = response.headers.get('Location');
+    if (!location) {
+      return response;
+    }
+
+    const nextUrl = new URL(location, currentUrl);
+    const nextHeaders = new Headers(currentOptions.headers);
+
+    if (nextUrl.origin !== currentUrl.origin) {
+      stripSensitiveRequestHeaders(nextHeaders);
+    }
+
+    let nextMethod = String(currentOptions.method || 'GET').toUpperCase();
+    let nextBody = currentOptions.body;
+    const redirectsPostToGet =
+      (response.status === 301 || response.status === 302) && nextMethod === 'POST';
+    const redirectsToGet = response.status === 303 && nextMethod !== 'HEAD';
+
+    if (redirectsPostToGet || redirectsToGet) {
+      nextMethod = 'GET';
+      nextBody = undefined;
+      nextHeaders.delete('Content-Length');
+      nextHeaders.delete('Content-Type');
+      nextHeaders.delete('Transfer-Encoding');
+    } else if (
+      nextBody !== undefined &&
+      nextBody !== null &&
+      !['GET', 'HEAD'].includes(nextMethod)
+    ) {
+      return createErrorResponse(
+        'Refusing to replay an authenticated request body across an upstream redirect',
+        409
+      );
+    }
+
+    currentOptions = {
+      ...currentOptions,
+      method: nextMethod,
+      body: nextBody,
+      headers: nextHeaders,
+      redirect: 'manual'
+    };
+    currentUrl = nextUrl;
+    response = await fetch(currentUrl, currentOptions);
+  }
+
+  return response;
+}
+
+/**
  * Follows a Docker redirect without forwarding credentials to the redirected host.
  * @param {Response} response
  * @param {string} targetUrl
@@ -143,13 +221,7 @@ function createFetchOptions({
  * @returns {Promise<Response>} Redirect-followed response, or the original response when no redirect is needed.
  */
 async function followDockerRedirectIfNeeded(response, targetUrl, finalFetchOptions) {
-  if (
-    response.status !== 301 &&
-    response.status !== 302 &&
-    response.status !== 303 &&
-    response.status !== 307 &&
-    response.status !== 308
-  ) {
+  if (!REDIRECT_STATUSES.has(response.status)) {
     return response;
   }
 
@@ -159,7 +231,7 @@ async function followDockerRedirectIfNeeded(response, targetUrl, finalFetchOptio
   }
 
   const redirectHeaders = new Headers(finalFetchOptions.headers);
-  redirectHeaders.delete('Authorization');
+  stripSensitiveRequestHeaders(redirectHeaders);
 
   const redirectOptions = /** @type {RequestInit} */ ({
     ...finalFetchOptions,
@@ -171,9 +243,10 @@ async function followDockerRedirectIfNeeded(response, targetUrl, finalFetchOptio
 }
 
 /**
- * Executes the upstream fetch, including HEAD fallback probing and Docker redirect handling.
+ * Executes the upstream fetch, including HEAD fallback probing and redirect handling.
  * @param {{
  *   fetchOptions: RequestInit,
+ *   hasSensitiveHeaders: boolean,
  *   request: Request,
  *   requestContext: {
  *     isDocker: boolean
@@ -183,7 +256,14 @@ async function followDockerRedirectIfNeeded(response, targetUrl, finalFetchOptio
  * }} options
  * @returns {Promise<Response>} Upstream response.
  */
-async function executeFetch({ fetchOptions, request, requestContext, requestHeaders, targetUrl }) {
+async function executeFetch({
+  fetchOptions,
+  hasSensitiveHeaders,
+  request,
+  requestContext,
+  requestHeaders,
+  targetUrl
+}) {
   const finalFetchOptions = /** @type {RequestInit} */ ({
     ...fetchOptions,
     signal: /** @type {AbortSignal} */ (fetchOptions.signal)
@@ -197,15 +277,23 @@ async function executeFetch({ fetchOptions, request, requestContext, requestHead
   if (request.method === 'HEAD') {
     response = await fetch(targetUrl, finalFetchOptions);
 
+    if (hasSensitiveHeaders && !requestContext.isDocker) {
+      response = await followSensitiveRedirects(response, targetUrl, finalFetchOptions);
+    }
+
     if (response.ok && !response.headers.get('Content-Length')) {
       const rangeHeaders = new Headers(requestHeaders);
       rangeHeaders.set('Range', 'bytes=0-0');
-
-      const rangeResponse = await fetch(targetUrl, {
+      const rangeOptions = /** @type {RequestInit} */ ({
         ...finalFetchOptions,
         method: 'GET',
         headers: rangeHeaders
       });
+
+      let rangeResponse = await fetch(targetUrl, rangeOptions);
+      if (hasSensitiveHeaders && !requestContext.isDocker) {
+        rangeResponse = await followSensitiveRedirects(rangeResponse, targetUrl, rangeOptions);
+      }
 
       let contentLength = null;
 
@@ -233,6 +321,10 @@ async function executeFetch({ fetchOptions, request, requestContext, requestHead
     }
   } else {
     response = await fetch(targetUrl, finalFetchOptions);
+
+    if (hasSensitiveHeaders && !requestContext.isDocker) {
+      response = await followSensitiveRedirects(response, targetUrl, finalFetchOptions);
+    }
   }
 
   if (requestContext.isDocker) {
@@ -315,6 +407,7 @@ async function retryDockerWithAnonymousToken({
  *   canUseCache: boolean,
  *   config: import('../config/index.js').ApplicationConfig,
  *   effectivePath: string,
+ *   hasSensitiveHeaders?: boolean,
  *   monitor: import('../utils/performance.js').PerformanceMonitor,
  *   platform: string,
  *   request: Request,
@@ -337,6 +430,7 @@ export async function fetchUpstreamResponse({
   canUseCache,
   config,
   effectivePath,
+  hasSensitiveHeaders = false,
   monitor,
   platform,
   request,
@@ -351,6 +445,7 @@ export async function fetchUpstreamResponse({
     cachePolicy,
     canUseCache,
     config,
+    hasSensitiveHeaders,
     request,
     requestContext,
     shouldPassthroughRequest,
@@ -371,6 +466,7 @@ export async function fetchUpstreamResponse({
       fetchOptions.signal = controller.signal;
       response = await executeFetch({
         fetchOptions,
+        hasSensitiveHeaders,
         request,
         requestContext,
         requestHeaders,
