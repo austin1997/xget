@@ -188,7 +188,11 @@ async function followSensitiveRedirects(initialResponse, initialUrl, initialOpti
       nextHeaders.delete('Content-Length');
       nextHeaders.delete('Content-Type');
       nextHeaders.delete('Transfer-Encoding');
-    } else if (nextBody !== undefined && nextBody !== null && !['GET', 'HEAD'].includes(nextMethod)) {
+    } else if (
+      nextBody !== undefined &&
+      nextBody !== null &&
+      !['GET', 'HEAD'].includes(nextMethod)
+    ) {
       return createErrorResponse(
         'Refusing to replay an authenticated request body across an upstream redirect',
         409
@@ -403,7 +407,7 @@ async function retryDockerWithAnonymousToken({
  *   canUseCache: boolean,
  *   config: import('../config/index.js').ApplicationConfig,
  *   effectivePath: string,
- *   hasSensitiveHeaders: boolean,
+ *   hasSensitiveHeaders?: boolean,
  *   monitor: import('../utils/performance.js').PerformanceMonitor,
  *   platform: string,
  *   request: Request,
@@ -426,7 +430,7 @@ export async function fetchUpstreamResponse({
   canUseCache,
   config,
   effectivePath,
-  hasSensitiveHeaders,
+  hasSensitiveHeaders = false,
   monitor,
   platform,
   request,
