@@ -19,7 +19,12 @@ import { getDefaultCache, tryReadCachedResponse } from '../upstream/cache.js';
 import { resolveCachePolicy } from '../upstream/cache-policy.js';
 import { fetchUpstreamResponse } from '../upstream/fetch-upstream.js';
 import { PerformanceMonitor, addPerformanceHeaders } from '../utils/performance.js';
-import { addCorsHeaders, addSecurityHeaders, createErrorResponse } from '../utils/security.js';
+import {
+  addCorsHeaders,
+  addSecurityHeaders,
+  createErrorResponse,
+  hasSensitiveRequestHeaders
+} from '../utils/security.js';
 import { getAllowedMethods, isProtocolRequest, validateRequest } from '../utils/validation.js';
 import { createRequestContext } from './request-context.js';
 
@@ -107,11 +112,7 @@ export async function handleRequest(request, env, ctx) {
             } else {
               const { cacheTargetUrl, platform, targetUrl } = resolvedTarget;
               const authorization = request.headers.get('Authorization');
-              const hasSensitiveHeaders = Boolean(
-                authorization ||
-                request.headers.get('Cookie') ||
-                request.headers.get('Proxy-Authorization')
-              );
+              const hasSensitiveHeaders = hasSensitiveRequestHeaders(request.headers);
               const canUseCache = request.method === 'GET' || request.method === 'HEAD';
               const shouldPassthroughRequest = isProtocolRequest(requestContext) || !canUseCache;
               const cachePolicy = resolveCachePolicy({
@@ -147,6 +148,7 @@ export async function handleRequest(request, env, ctx) {
                   canUseCache,
                   config,
                   effectivePath,
+                  hasSensitiveHeaders,
                   monitor,
                   platform,
                   request,
