@@ -8,6 +8,11 @@ workers_dev = false
 [placement]
 mode = "smart"
 
+[vars]
+# Hardened default for the Cloudflare Worker deployment. Add platform keys here
+# only when you actually need them. Use "*" to restore the full upstream catalog.
+ALLOWED_PLATFORMS = "gh,hf,npm,pypi,pypi-files,cr-docker,cr-ghcr"
+
 # Keep request/response metadata out of persistent Cloudflare logs by default.
 # Temporarily enable observability in the dashboard when troubleshooting.
 [observability]
