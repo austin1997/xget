@@ -22,7 +22,7 @@ import { normalizeRegistryApiPath } from '../protocols/docker.js';
 import { shouldVaryCacheByOrigin } from '../upstream/cache-policy.js';
 import { createErrorResponse } from '../utils/security.js';
 
-export const HOME_PAGE_URL = 'https://github.com/austin1997/xget';
+export const HOME_PAGE_URL = 'https://github.com/xixu-me/Xget';
 
 /**
  * Creates the canonical homepage redirect response.
